@@ -3,6 +3,16 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **A send no longer fails when the trivia source is mid-reconnect.** MeshMonitor answers
+  `503 Not connected to Meshtastic node` for about 60 s while a virtual-node source
+  reconnects; a question that landed in that gap was dropped (one round lost 2026-12-18).
+  `MeshMonitorTransport.send_message` now retries a 503 or a refused connection with
+  backoff (5, 10, 20, 20, 20 s) for up to 75 s. A read timeout is not retried, since the
+  packet may already be on the air.
+
 ## [1.11.1] - 2026-07-25
 
 ### Fixed

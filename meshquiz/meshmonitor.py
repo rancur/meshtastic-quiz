@@ -16,7 +16,8 @@ Key facts encoded here (see PLAN.md for how they were verified):
 from __future__ import annotations
 
 import logging
-from typing import List, Optional
+import time
+from typing import Callable, List, Optional
 
 import requests
 
@@ -39,13 +40,23 @@ def _packet_id_from_message_id(message_id: str) -> Optional[int]:
 class MeshMonitorTransport(Transport):
     def __init__(self, base_url: str, token: str, timeout_s: float = 15.0,
                  source_id: str = "", session: Optional[requests.Session] = None,
-                 send_source_id: str = ""):
+                 send_source_id: str = "",
+                 send_retry_window_s: float = 75.0,
+                 sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic):
         self.base = base_url.rstrip("/")
         self.api = f"{self.base}/api/v1"
         self.token = token
         self.timeout = timeout_s
         self._source_id = source_id or None
         self._send_source_id = send_source_id or None
+        # MeshMonitor answers 503 "Not connected to Meshtastic node" while the send
+        # source is reconnecting. A virtual node's reconnect gap is about 60 s, so retry
+        # for a little longer than that. 503 and a refused connection mean the packet
+        # was never accepted, so retrying cannot double-post.
+        self._send_retry_window_s = send_retry_window_s
+        self._sleep = sleep
+        self._clock = clock
         self.s = session or requests.Session()
         self.s.headers.update({"Authorization": f"Bearer {token}",
                                "Content-Type": "application/json"})
@@ -77,11 +88,33 @@ class MeshMonitorTransport(Transport):
         # error. Path scope beats body.sourceId: it cannot be ignored.
         url = (f"{self.api}/sources/{self._send_source_id}/messages"
                if self._send_source_id else f"{self.api}/messages")
-        r = self.s.post(url,
-                        json={"text": text, "channel": channel},
-                        timeout=self.timeout)
-        if r.status_code not in (200, 201, 202):
-            raise RuntimeError(f"send failed {r.status_code}: {r.text[:200]}")
+        deadline = self._clock() + self._send_retry_window_s
+        delay = 5.0
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                r = self.s.post(url,
+                                json={"text": text, "channel": channel},
+                                timeout=self.timeout)
+                retryable = r.status_code == 503
+                err = f"send failed {r.status_code}: {r.text[:200]}"
+            except requests.ConnectionError as e:
+                # Refused/reset before a response: the request was not accepted.
+                # A read timeout is NOT retried here: the send may have gone out.
+                r, retryable, err = None, True, f"send failed: {e}"
+            if r is not None and r.status_code in (200, 201, 202):
+                break
+            remaining = deadline - self._clock()
+            if not retryable or remaining <= 0:
+                raise RuntimeError(err)
+            wait = min(delay, remaining)
+            log.warning("%s; retry %d in %.0fs (%.0fs left in window)",
+                        err, attempt, wait, remaining)
+            self._sleep(wait)
+            delay = min(delay * 2, 20.0)
+        if attempt > 1:
+            log.info("send succeeded on attempt %d", attempt)
         body = r.json()
         data = body.get("data", body)
         req = data.get("requestId")
